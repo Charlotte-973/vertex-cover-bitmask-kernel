@@ -1,323 +1,308 @@
+"""Exact minimum vertex cover sizes for a batch of small graphs.
+
+Strategy, per connected component:
+  * dense parts: minimum cover = vertices outside a maximum
+    independent set, and that set is a maximum clique of the
+    complement graph, searched with a greedy-colouring bound;
+  * sparse parts: branch on a highest-degree vertex (take it, or
+    take every neighbour), with leaf reduction and a matching
+    lower bound to prune.
+All adjacency is held in Python integers used as bitmasks, so set
+operations are single machine-level bigint ops.
+"""
 import os
 import sys
 
-sys.setrecursionlimit(10000)
+sys.setrecursionlimit(100000)
 
 
-def greedy_mis_size(n, adj, passes):
-    """Lower bound on the maximum independent set size: greedy passes
-    in increasing-degree order, rotated. Also gives a vertex-cover
-    upper bound of n - size."""
-    full = (1 << n) - 1
-    order = sorted(range(n), key=lambda v: adj[v].bit_count())
-    doubled = order + order
-    best = 0
-    for start in range(min(n, passes)):
-        cand = full
-        cnt = 0
-        for v in doubled[start:start + n]:
-            if cand >> v & 1:
-                cnt += 1
-                cand &= ~adj[v] & ~(1 << v)
-                if not cand:
+def greedy_independent_floor(size, neighbours, rounds=6):
+    """A cheap lower bound on the independence number.
+
+    Repeatedly sweep vertices from lowest degree upwards, keeping a
+    vertex whenever none of its neighbours was kept; rotate the
+    sweep start between rounds and keep the best tally.
+    """
+    rank = sorted(range(size), key=lambda v: neighbours[v].bit_count())
+    ring = rank + rank
+    champion = 0
+    for offset in range(min(size, rounds)):
+        pool = (1 << size) - 1
+        tally = 0
+        for v in ring[offset:offset + size]:
+            if pool & (1 << v):
+                tally += 1
+                pool &= ~neighbours[v]
+                pool &= ~(1 << v)
+                if not pool:
                     break
-        if cnt > best:
-            best = cnt
-    return best
+        if tally > champion:
+            champion = tally
+    return champion
 
 
-def mvc_clique(n, adj):
-    """Minimum vertex cover = n - maximum independent set.
-    Maximum independent set = maximum clique in the complement graph,
-    solved with bitmask branch-and-bound and greedy-colouring bounds
-    (Tomita-style). Fast on medium/dense graphs."""
-    full = (1 << n) - 1
-    cadj = [full ^ adj[v] ^ (1 << v) for v in range(n)]
-    best = greedy_mis_size(n, adj, 6)
+def cover_via_clique(size, neighbours):
+    """Dense route: colour-bounded maximum clique on the complement."""
+    everything = (1 << size) - 1
+    complement = [everything ^ neighbours[v] ^ (1 << v) for v in range(size)]
+    record = [greedy_independent_floor(size, neighbours)]
 
-    def expand(size, cand):
-        nonlocal best
-        # Greedy colouring of the complement graph restricted to cand:
-        # colour classes are independent sets in the complement, so a
-        # vertex coloured c can extend the clique by at most c.
-        # Vertices are stored encoded as (vertex << 6) | colour.
-        verts = []
-        append = verts.append
-        p = cand
+    def grow(depth, candidates):
+        # Colour candidates greedily; a vertex painted with colour c
+        # can add at most c more clique members, which prunes hard.
+        painted = []
+        leftover = candidates
         colour = 0
-        while p:
+        while leftover:
             colour += 1
-            avail = p
-            while avail:
-                lsb = avail & -avail
-                v = lsb.bit_length() - 1
-                append((v << 6) | colour)
-                p &= ~lsb
-                avail &= ~lsb
-                avail &= ~cadj[v]
-        p = cand
-        for idx in range(len(verts) - 1, -1, -1):
-            code = verts[idx]
-            if size + (code & 63) <= best:
+            layer = leftover
+            while layer:
+                bit = layer & -layer
+                v = bit.bit_length() - 1
+                painted.append((v, colour))
+                leftover &= ~bit
+                layer &= ~bit
+                layer &= ~complement[v]
+        pool = candidates
+        for v, bound in reversed(painted):
+            if depth + bound <= record[0]:
                 return
-            v = code >> 6
-            newp = p & cadj[v]
-            if newp:
-                expand(size + 1, newp)
-            elif size + 1 > best:
-                best = size + 1
-            p &= ~(1 << v)
+            nxt = pool & complement[v]
+            if nxt:
+                grow(depth + 1, nxt)
+            elif depth + 1 > record[0]:
+                record[0] = depth + 1
+            pool &= ~(1 << v)
 
-    expand(0, full)
-    return n - best
+    grow(0, everything)
+    return size - record[0]
 
 
-def mvc_branch(n, adj):
-    """Branch-and-bound vertex cover for sparse graphs: leaf reduction,
-    matching lower bound, branch on a maximum-degree vertex
-    (take it, or take all of its neighbours)."""
-    # Upper bounds: greedy cover, and complement of a greedy
-    # independent set; keep the tighter one.
-    alive = (1 << n) - 1
-    best = 0
-    while True:
-        bv = -1
-        bd = 0
-        mm = alive
-        while mm:
-            lsb = mm & -mm
-            v = lsb.bit_length() - 1
-            mm &= ~lsb
-            d = (adj[v] & alive).bit_count()
-            if d > bd:
-                bd = d
-                bv = v
-        if bd == 0:
+def cover_via_branching(size, neighbours):
+    """Sparse route: branch-and-bound directly on the cover."""
+    # Starting ceiling: greedily take the busiest vertex, or take the
+    # complement of a greedy independent set, whichever is smaller.
+    remaining = (1 << size) - 1
+    ceiling = 0
+    while remaining:
+        busiest, degree = -1, 0
+        scan = remaining
+        while scan:
+            bit = scan & -scan
+            v = bit.bit_length() - 1
+            scan &= ~bit
+            d = (neighbours[v] & remaining).bit_count()
+            if d > degree:
+                busiest, degree = v, d
+        if degree == 0:
             break
-        best += 1
-        alive &= ~(1 << bv)
-    alt = n - greedy_mis_size(n, adj, 6)
-    if alt < best:
-        best = alt
-    # Lower bound from a greedy packing of vertex-disjoint cliques:
-    # a clique of size s needs s - 1 cover vertices. This closes
-    # clique-like sparse graphs (e.g. rings of K4/K5) immediately,
-    # where plain branching would explode.
-    if n >= 14:
-        alive = (1 << n) - 1
-        lb = 0
-        while alive:
-            lsb = alive & -alive
-            cand = adj[lsb.bit_length() - 1] & alive
-            clique = lsb
-            size = 1
-            while cand:
-                l2 = cand & -cand
-                clique |= l2
-                size += 1
-                cand &= adj[l2.bit_length() - 1]
-            if size > 1:
-                lb += size - 1
-            alive &= ~clique
-        if lb >= best:
-            return best
+        ceiling += 1
+        remaining &= ~(1 << busiest)
+    ceiling = min(ceiling, size - greedy_independent_floor(size, neighbours))
 
-    def rec(alive, chosen):
-        nonlocal best
+    # A packing of disjoint cliques bounds the cover from below:
+    # a clique of s vertices needs s-1 of them in any cover. This
+    # settles clique-ring shaped sparse graphs at once.
+    if size >= 14:
+        pool = (1 << size) - 1
+        floor = 0
+        while pool:
+            seed = pool & -pool
+            reach = neighbours[seed.bit_length() - 1] & pool
+            clique, width = seed, 1
+            while reach:
+                bit = reach & -reach
+                clique |= bit
+                width += 1
+                reach &= neighbours[bit.bit_length() - 1]
+            if width > 1:
+                floor += width - 1
+            pool &= ~clique
+        if floor >= ceiling:
+            return ceiling
+
+    best = [ceiling]
+
+    def search(alive, taken):
         while True:
             if not alive:
-                if chosen < best:
-                    best = chosen
+                best[0] = min(best[0], taken)
                 return
-            leaf_nb = -1
-            maxd = 0
-            maxv = -1
-            deg_sum = 0
-            mm = alive
-            while mm:
-                lsb = mm & -mm
-                v = lsb.bit_length() - 1
-                mm &= ~lsb
-                nb = adj[v] & alive
-                d = nb.bit_count()
-                deg_sum += d
+            leaf_neighbour = -1
+            busiest, degree, edge_ends = -1, 0, 0
+            scan = alive
+            while scan:
+                bit = scan & -scan
+                v = bit.bit_length() - 1
+                scan &= ~bit
+                inside = neighbours[v] & alive
+                d = inside.bit_count()
+                edge_ends += d
                 if d == 0:
-                    alive &= ~lsb
+                    alive &= ~bit
                 elif d == 1:
-                    leaf_nb = nb.bit_length() - 1
-                if d > maxd:
-                    maxd = d
-                    maxv = v
-            if leaf_nb >= 0:
-                # Some minimum cover contains the leaf's neighbour.
-                chosen += 1
-                alive &= ~(1 << leaf_nb)
+                    leaf_neighbour = inside.bit_length() - 1
+                if d > degree:
+                    busiest, degree = v, d
+            if leaf_neighbour >= 0:
+                # Some optimal cover uses a leaf's only neighbour.
+                taken += 1
+                alive &= ~(1 << leaf_neighbour)
                 continue
             if not alive:
-                if chosen < best:
-                    best = chosen
+                best[0] = min(best[0], taken)
                 return
             break
-        if chosen >= best:
+        if taken >= best[0]:
             return
-        # Cheap lower bound: each chosen vertex covers at most maxd
-        # of the remaining deg_sum // 2 edges.
-        if chosen + (deg_sum // 2 + maxd - 1) // maxd >= best:
+        edges = edge_ends // 2
+        if taken + (edges + degree - 1) // degree >= best[0]:
             return
-        # Stronger lower bound: size of a greedy maximal matching.
-        used = 0
-        match = 0
-        mm = alive
-        while mm:
-            lsb = mm & -mm
-            v = lsb.bit_length() - 1
-            mm &= ~lsb
-            if used & lsb:
+        # Maximal matching: its edges need distinct cover vertices.
+        matched, pairs, scan = 0, 0, alive
+        while scan:
+            bit = scan & -scan
+            v = bit.bit_length() - 1
+            scan &= ~bit
+            if matched & bit:
                 continue
-            nb = adj[v] & alive & ~used
-            if nb:
-                used |= lsb | (nb & -nb)
-                match += 1
-        if chosen + match >= best:
+            options = neighbours[v] & alive & ~matched
+            if options:
+                matched |= bit | (options & -options)
+                pairs += 1
+        if taken + pairs >= best[0]:
             return
-        v = maxv
-        nb = adj[v] & alive
-        if nb.bit_count() <= 3:
-            rec(alive & ~nb & ~(1 << v), chosen + nb.bit_count())
-            rec(alive & ~(1 << v), chosen + 1)
+        around = neighbours[busiest] & alive
+        # Try the cheaper-looking side first so the ceiling drops
+        # early: taking the vertex costs 1, taking its neighbours
+        # costs their count.
+        if around.bit_count() <= 3:
+            search(alive & ~around & ~(1 << busiest), taken + around.bit_count())
+            search(alive & ~(1 << busiest), taken + 1)
         else:
-            rec(alive & ~(1 << v), chosen + 1)
-            rec(alive & ~nb & ~(1 << v), chosen + nb.bit_count())
+            search(alive & ~(1 << busiest), taken + 1)
+            search(alive & ~around & ~(1 << busiest), taken + around.bit_count())
 
-    rec((1 << n) - 1, 0)
-    return best
+    search((1 << size) - 1, 0)
+    return best[0]
 
 
-def solve_graph(n, adj):
-    total = 0
-    unseen = (1 << n) - 1
+def component_cover(size, neighbours):
+    """Split into components, route each to the solver that fits."""
+    answer = 0
+    unseen = (1 << size) - 1
     while unseen:
-        # Extract one connected component.
         seed = unseen & -unseen
-        comp = seed
-        frontier = seed
+        members, frontier = seed, seed
         while frontier:
-            nxt = 0
-            mm = frontier
-            while mm:
-                lsb = mm & -mm
-                nxt |= adj[lsb.bit_length() - 1]
-                mm &= ~lsb
-            frontier = nxt & unseen & ~comp
-            comp |= frontier
-        unseen &= ~comp
-        if comp == (1 << n) - 1:
-            # Whole graph is one component: no relabelling needed.
-            k = n
-            sub = adj
-            deg_sum = 0
-            for v in range(n):
-                deg_sum += adj[v].bit_count()
+            spread = 0
+            scan = frontier
+            while scan:
+                bit = scan & -scan
+                spread |= neighbours[bit.bit_length() - 1]
+                scan &= ~bit
+            frontier = spread & unseen & ~members
+            members |= frontier
+        unseen &= ~members
+        if members == (1 << size) - 1:
+            count, local = size, neighbours
+            degree_total = sum(nb.bit_count() for nb in neighbours)
         else:
-            verts = []
-            mm = comp
-            while mm:
-                lsb = mm & -mm
-                verts.append(lsb.bit_length() - 1)
-                mm &= ~lsb
-            k = len(verts)
-            if k == 1:
+            labels = []
+            scan = members
+            while scan:
+                bit = scan & -scan
+                labels.append(bit.bit_length() - 1)
+                scan &= ~bit
+            count = len(labels)
+            if count == 1:
                 continue
-            pos = {v: i for i, v in enumerate(verts)}
-            sub = [0] * k
-            deg_sum = 0
-            for i, v in enumerate(verts):
-                nb = adj[v] & comp
-                deg_sum += nb.bit_count()
-                m = 0
-                while nb:
-                    lsb = nb & -nb
-                    m |= 1 << pos[lsb.bit_length() - 1]
-                    nb &= ~lsb
-                sub[i] = m
-        # Sparse components go to branch-and-bound vertex cover: the
-        # complement-clique colouring bound is weak there (e.g. rings
-        # of odd cycles), while branching is strong. Dense components
-        # go to the clique solver, where branching would explode.
-        if 2 * deg_sum <= 9 * k:  # average degree <= 4.5
-            # Triangle-rich sparse graphs (rings of small cliques)
-            # explode the branch-and-bound but are trivial for the
-            # clique solver; triangle-poor sparse graphs (rings of
-            # odd cycles) are the opposite. Count triangles, with
-            # early exit, to route between them.
-            triangles = 0
-            limit = (k + 1) // 2
-            for u in range(k):
-                higher = sub[u] & ~((1 << (u + 1)) - 1)
-                mm = higher
-                while mm:
-                    lsb = mm & -mm
-                    v = lsb.bit_length() - 1
-                    mm &= ~lsb
-                    triangles += (sub[u] & sub[v] & ~((1 << (v + 1)) - 1)).bit_count()
-                if triangles >= limit:
-                    break
-            if triangles >= limit:
-                total += mvc_clique(k, sub)
-            else:
-                total += mvc_branch(k, sub)
+            place = {v: i for i, v in enumerate(labels)}
+            local = [0] * count
+            degree_total = 0
+            for i, v in enumerate(labels):
+                inside = neighbours[v] & members
+                degree_total += inside.bit_count()
+                mask = 0
+                while inside:
+                    bit = inside & -inside
+                    mask |= 1 << place[bit.bit_length() - 1]
+                    inside &= ~bit
+                local[i] = mask
+        if 2 * degree_total > 9 * count:
+            answer += cover_via_clique(count, local)
+            continue
+        # Sparse but triangle-rich (rings of small cliques) suits the
+        # clique route; triangle-poor (rings of odd cycles) suits
+        # branching. Count triangles with an early stop.
+        triangles, threshold = 0, (count + 1) // 2
+        for u in range(count):
+            above_u = local[u] & ~((1 << (u + 1)) - 1)
+            scan = above_u
+            while scan:
+                bit = scan & -scan
+                v = bit.bit_length() - 1
+                scan &= ~bit
+                triangles += (local[u] & local[v] & ~((1 << (v + 1)) - 1)).bit_count()
+            if triangles >= threshold:
+                break
+        if triangles >= threshold:
+            answer += cover_via_clique(count, local)
         else:
-            total += mvc_clique(k, sub)
-    return total
+            answer += cover_via_branching(count, local)
+    return answer
+
+
+def solve_batch(numbers):
+    """Walk the flat integer stream: T, then T graphs of N M + edges."""
+    results = []
+    if not numbers:
+        return results
+    cursor = 1
+    for _ in range(numbers[0]):
+        size, edge_lines = numbers[cursor], numbers[cursor + 1]
+        cursor += 2
+        neighbours = [0] * size
+        forced = 0
+        for _ in range(edge_lines):
+            u, v = numbers[cursor], numbers[cursor + 1]
+            cursor += 2
+            if u == v:
+                forced |= 1 << u
+            else:
+                neighbours[u] |= 1 << v
+                neighbours[v] |= 1 << u
+        if not forced:
+            results.append(component_cover(size, neighbours))
+            continue
+        # A self-loop pins its vertex into every cover; drop those
+        # vertices and solve what is left of the graph.
+        keep = [v for v in range(size) if not (forced >> v) & 1]
+        place = {v: i for i, v in enumerate(keep)}
+        reduced = [0] * len(keep)
+        for i, v in enumerate(keep):
+            inside = neighbours[v] & ~forced
+            mask = 0
+            while inside:
+                bit = inside & -inside
+                mask |= 1 << place[bit.bit_length() - 1]
+                inside &= ~bit
+            reduced[i] = mask
+        results.append(forced.bit_count() + component_cover(len(keep), reduced))
+    return results
 
 
 def main():
-    names = [f for f in os.listdir('/input') if f.endswith('.in')]
-    name = names[0]
-    with open('/input/' + name, 'rb') as fh:
-        data = list(map(int, fh.read().split()))
-    out = []
-    if data:
-        t = data[0]
-        i = 1
-        for _ in range(t):
-            n = data[i]
-            m = data[i + 1]
-            i += 2
-            adj = [0] * n
-            forced = 0
-            for _ in range(m):
-                u = data[i]
-                v = data[i + 1]
-                i += 2
-                if u == v:
-                    forced |= 1 << u
-                else:
-                    adj[u] |= 1 << v
-                    adj[v] |= 1 << u
-            if forced:
-                # A self-loop forces its vertex into every cover.
-                cnt = forced.bit_count()
-                keep = [v for v in range(n) if not (forced >> v & 1)]
-                pos = {v: j for j, v in enumerate(keep)}
-                sub = [0] * len(keep)
-                for j, v in enumerate(keep):
-                    nb = adj[v] & ~forced
-                    mmask = 0
-                    while nb:
-                        lsb = nb & -nb
-                        mmask |= 1 << pos[lsb.bit_length() - 1]
-                        nb &= ~lsb
-                    sub[j] = mmask
-                out.append(str(cnt + solve_graph(len(keep), sub)))
-            else:
-                out.append(str(solve_graph(n, adj)))
-    os.makedirs('/output', exist_ok=True)
-    out_path = '/output/' + name[:-3] + '.out'
-    with open(out_path, 'w') as fh:
-        fh.write('\n'.join(out) + ('\n' if out else ''))
-    os.chmod(out_path, 0o644)
+    batch = [name for name in os.listdir("/input") if name.endswith(".in")][0]
+    with open("/input/" + batch, "rb") as handle:
+        numbers = list(map(int, handle.read().split()))
+    lines = [str(value) for value in solve_batch(numbers)]
+    os.makedirs("/output", exist_ok=True)
+    target = "/output/" + batch[:-3] + ".out"
+    with open(target, "w") as handle:
+        handle.write("\n".join(lines) + ("\n" if lines else ""))
+    os.chmod(target, 0o644)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
